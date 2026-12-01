@@ -13,6 +13,7 @@
 #include <X11/Xft/Xft.h>
 #include <X11/extensions/dpms.h>
 #include <locale.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,20 +23,25 @@
 
 #define SIDE_SCALE 0.44 /* AM/PM + seconds column, relative to H:MM digits */
 #define DATE_SCALE 0.30 /* date size relative to the H:MM digits */
+#define SUN_SCALE 0.12  /* sunrise/sunset line size relative to the H:MM digits */
 #define FILL_W 0.92     /* max fraction of screen width the clock may use */
 #define FILL_H 0.85     /* max fraction of screen height */
 
 static struct {
-	const char *font, *datefont, *fg, *datefg, *bg, *datefmt;
-	int h24, seconds, date;
+	const char *font, *datefont, *fg, *datefg, *dayfg, *daydatefg, *bg, *datefmt;
+	const char *lat_s, *lon_s;
+	double lat, lon;
+	int h24, seconds, date, sun, suntimes;
 } opt = {
 	.font = "ABeeZee",
 	.datefont = "ABeeZee",
 	.fg = "#ff0000",
 	.datefg = "#b20000",
+	.dayfg = "#0088f8",
+	.daydatefg = "#005fae",
 	.bg = "#000000",
 	.datefmt = "%A - %B %-d",
-	.h24 = 0, .seconds = 1, .date = 1,
+	.h24 = 0, .seconds = 1, .date = 1, .sun = 0, .suntimes = 1,
 };
 
 static Display *dpy;
@@ -43,13 +49,14 @@ static int scr, W, H;
 static Window root, win;
 static Pixmap pix;
 static XftDraw *xd;
-static XftColor c_fg, c_date, c_bg;
-static XftFont *f_time, *f_side, *f_date;
+static XftColor c_fg, c_date, c_dayfg, c_daydate, c_bg;
+static XftColor *cur_fg = &c_fg, *cur_date = &c_date; /* night or day colors */
+static XftFont *f_time, *f_side, *f_date, *f_sun;
 
 /* layout metrics, recomputed whenever the screen size changes */
-static int cell_w, colon_w, date_gap;
+static int cell_w, colon_w;
 static int side_cell, side_gap, side_top; /* the AM/PM-over-seconds column */
-static int digit_top, digit_h, base_y, date_base_y;
+static int digit_top, digit_h, base_y, date_base_y, sun_base_y;
 
 static void die(const char *msg, const char *arg)
 {
@@ -80,7 +87,8 @@ static void close_fonts(void)
 	if (f_time) XftFontClose(dpy, f_time);
 	if (f_side) XftFontClose(dpy, f_side);
 	if (f_date) XftFontClose(dpy, f_date);
-	f_time = f_side = f_date = NULL;
+	if (f_sun) XftFontClose(dpy, f_sun);
+	f_time = f_side = f_date = f_sun = NULL;
 }
 
 static int max_digit_w(XftFont *f)
@@ -96,6 +104,7 @@ static int max_digit_w(XftFont *f)
 }
 
 static int has_side(void) { return !opt.h24 || opt.seconds; }
+static int has_sunline(void) { return opt.sun && opt.suntimes; }
 
 /* Open fonts with the H:MM digits at `px` pixels; return the size of the
  * widest possible clock line and of the whole (clock + date) block.
@@ -103,6 +112,7 @@ static int has_side(void) { return !opt.h24 || opt.seconds; }
  *   H:MM  AM        big hours and minutes, with a small column on the right:
  *         ss        AM/PM top-aligned, seconds baseline-aligned
  *   Weekday - Month day
+ *   Sunset 5:32 PM               (or the next sunrise, after dark)
  */
 static void open_fonts(double px, int *bw, int *bh)
 {
@@ -112,6 +122,8 @@ static void open_fonts(double px, int *bw, int *bh)
 	f_time = font_at(opt.font, px);
 	f_side = font_at(opt.font, px * SIDE_SCALE);
 	f_date = font_at(opt.datefont, px * DATE_SCALE);
+	if (has_sunline())
+		f_sun = font_at(opt.datefont, px * SUN_SCALE);
 
 	/* Every digit gets the same cell width so the clock doesn't jitter. */
 	cell_w = max_digit_w(f_time);
@@ -135,11 +147,15 @@ static void open_fonts(double px, int *bw, int *bh)
 		}
 		*bw += side_gap + w;
 	}
+	/* Baselines below are offsets from the top of the block; layout() adds it. */
 	*bh = digit_h;
-	date_gap = 0;
 	if (opt.date) {
-		date_gap = digit_h * 0.30;
-		*bh += date_gap + f_date->ascent + f_date->descent;
+		date_base_y = *bh + digit_h * 0.30 + f_date->ascent;
+		*bh = date_base_y + f_date->descent;
+	}
+	if (has_sunline()) {
+		sun_base_y = *bh + digit_h * (opt.date ? 0.12 : 0.30) + f_sun->ascent;
+		*bh = sun_base_y + f_sun->descent;
 	}
 }
 
@@ -161,7 +177,8 @@ static void layout(void)
 	}
 	top = (H - bh) / 2;
 	base_y = top + digit_top;
-	date_base_y = top + digit_h + date_gap + (opt.date ? f_date->ascent : 0);
+	date_base_y += top;
+	sun_base_y += top;
 }
 
 static void make_surface(void)
@@ -184,7 +201,7 @@ static void draw_cells(XftFont *f, int cell, int x, int y, const char *t)
 	for (const char *p = t; *p; p++) {
 		char s[2] = { *p, 0 };
 		int w = *p == ':' ? colon_w : cell;
-		XftDrawStringUtf8(xd, &c_fg, f, x + (w - extents(f, s).xOff) / 2, y,
+		XftDrawStringUtf8(xd, cur_fg, f, x + (w - extents(f, s).xOff) / 2, y,
 		                  (const FcChar8 *)s, 1);
 		x += w;
 	}
@@ -198,7 +215,14 @@ static int side_width(const char *ampm, const char *secs)
 	return w;
 }
 
-static void render(const char *hm, const char *ampm, const char *secs, const char *date)
+static void center_text(XftColor *c, XftFont *f, int y, const char *s)
+{
+	XftDrawStringUtf8(xd, c, f, (W - extents(f, s).xOff) / 2, y,
+	                  (const FcChar8 *)s, strlen(s));
+}
+
+static void render(const char *hm, const char *ampm, const char *secs, const char *date,
+                   const char *sun)
 {
 	int tw = 0, x;
 
@@ -211,23 +235,103 @@ static void render(const char *hm, const char *ampm, const char *secs, const cha
 	x += tw + side_gap;
 
 	if (ampm) /* top-aligned with the big digits */
-		XftDrawStringUtf8(xd, &c_fg, f_side, x, base_y - digit_top + side_top,
+		XftDrawStringUtf8(xd, cur_fg, f_side, x, base_y - digit_top + side_top,
 		                  (const FcChar8 *)ampm, strlen(ampm));
 	if (secs) /* baseline-aligned with the big digits */
 		draw_cells(f_side, side_cell, x, base_y, secs);
-	if (date) {
-		int dw = extents(f_date, date).xOff;
-		XftDrawStringUtf8(xd, &c_date, f_date, (W - dw) / 2, date_base_y,
-		                  (const FcChar8 *)date, strlen(date));
-	}
+	if (date)
+		center_text(cur_date, f_date, date_base_y, date);
+	if (sun && *sun)
+		center_text(cur_date, f_sun, sun_base_y, sun);
 	show();
+}
+
+enum { SUN_RISES, SUN_ALWAYS_UP, SUN_ALWAYS_DOWN };
+
+/* Sunrise and sunset on the calendar day `day`, for opt.lat/opt.lon.
+ * Uses the sunrise equation (as in NOAA's calculator), good to about a minute.
+ * https://en.wikipedia.org/wiki/Sunrise_equation */
+static int sun_times(const struct tm *day, time_t *rise, time_t *set)
+{
+	const double rad = M_PI / 180, j2000 = 946728000; /* 2000-01-01 12:00 UTC */
+	struct tm noon = { .tm_year = day->tm_year, .tm_mon = day->tm_mon,
+	                   .tm_mday = day->tm_mday, .tm_hour = 12 };
+	double n = round((timegm(&noon) - j2000) / 86400); /* days since J2000 */
+	double j = n + 0.0008 - opt.lon / 360;            /* mean solar noon */
+	double m = fmod(357.5291 + 0.98560028 * j, 360);  /* mean anomaly */
+	double c = 1.9148 * sin(m * rad) + 0.0200 * sin(2 * m * rad) + 0.0003 * sin(3 * m * rad);
+	double l = fmod(m + c + 180 + 102.9372, 360);      /* ecliptic longitude */
+	double transit = j + 0.0053 * sin(m * rad) - 0.0069 * sin(2 * l * rad);
+	double sin_d = sin(l * rad) * sin(23.4397 * rad);  /* declination */
+	double cos_d = sqrt(1 - sin_d * sin_d);
+	double cos_w = (sin(-0.833 * rad) - sin(opt.lat * rad) * sin_d) /
+	               (cos(opt.lat * rad) * cos_d);
+	double w;
+
+	if (cos_w > 1)
+		return SUN_ALWAYS_DOWN;
+	if (cos_w < -1)
+		return SUN_ALWAYS_UP;
+	w = acos(cos_w) / rad / 360; /* half the day length, in days */
+	*rise = j2000 + (transit - w) * 86400;
+	*set = j2000 + (transit + w) * 86400;
+	return SUN_RISES;
+}
+
+static void fmt_event(char *line, size_t len, const char *what, time_t t)
+{
+	struct tm tm;
+	char hm[32];
+
+	localtime_r(&t, &tm);
+	strftime(hm, sizeof hm, opt.h24 ? "%H:%M" : "%-I:%M %p", &tm);
+	snprintf(line, len, "%s %s", what, hm);
+}
+
+/* Is the sun up now? Also puts the next sunrise or sunset into `line`
+ * (empty during polar day or night). Looks at yesterday, today and tomorrow
+ * so the answer is right even when the local calendar day and the solar day
+ * don't line up. */
+static int sun_up(time_t now, const struct tm *tm, char *line, size_t len)
+{
+	static int last_year = -1, last_yday = -1, kind[3];
+	static time_t rise[3], set[3];
+	const char *what = NULL;
+	time_t next = 0;
+	int up = 0;
+
+	if (tm->tm_year != last_year || tm->tm_yday != last_yday) {
+		last_year = tm->tm_year;
+		last_yday = tm->tm_yday;
+		for (int i = 0; i < 3; i++) {
+			struct tm d = *tm;
+			d.tm_mday += i - 1; /* timegm() in sun_times() normalizes this */
+			kind[i] = sun_times(&d, &rise[i], &set[i]);
+		}
+	}
+	for (int i = 0; i < 3; i++) {
+		if (kind[i] != SUN_RISES)
+			continue;
+		if (now >= rise[i] && now < set[i])
+			up = 1;
+		if (rise[i] > now && (!what || rise[i] < next))
+			what = "Sunrise", next = rise[i];
+		if (set[i] > now && (!what || set[i] < next))
+			what = "Sunset", next = set[i];
+	}
+	line[0] = 0;
+	if (what)
+		fmt_event(line, len, what, next);
+	return up || kind[1] == SUN_ALWAYS_UP;
 }
 
 /* Redraw if the displayed text changed (or `force`). */
 static void tick(int force)
 {
-	static char last_t[32], last_d[256];
-	char t[32], hm[16], secs[4], d[256] = "";
+	static char last_t[32], last_d[256], last_sun[64];
+	static int last_day = -1;
+	char t[32], hm[16], secs[4], d[256] = "", sun[64] = "";
+	int day = 0;
 	const char *ampm = NULL;
 	time_t now = time(NULL);
 	struct tm tm;
@@ -244,11 +348,20 @@ static void tick(int force)
 	if (opt.date)
 		strftime(d, sizeof d, opt.datefmt, &tm);
 
-	if (!force && !strcmp(t, last_t) && !strcmp(d, last_d))
+	if (opt.sun)
+		day = sun_up(now, &tm, sun, sizeof sun);
+	cur_fg = day ? &c_dayfg : &c_fg;
+	cur_date = day ? &c_daydate : &c_date;
+
+	if (!force && !strcmp(t, last_t) && !strcmp(d, last_d) && !strcmp(sun, last_sun) &&
+	    day == last_day)
 		return;
 	snprintf(last_t, sizeof last_t, "%s", t);
 	snprintf(last_d, sizeof last_d, "%s", d);
-	render(hm, ampm, opt.seconds ? secs : NULL, opt.date ? d : NULL);
+	snprintf(last_sun, sizeof last_sun, "%s", sun);
+	last_day = day;
+	render(hm, ampm, opt.seconds ? secs : NULL, opt.date ? d : NULL,
+	       has_sunline() ? sun : NULL);
 }
 
 static void color(const char *name, XftColor *c)
@@ -288,6 +401,13 @@ static void usage(void)
 	      "  -fg COLOR      time color (default #ff0000)\n"
 	      "  -datefg COLOR  date color (default #b20000)\n"
 	      "  -bg COLOR      background color (default #000000)\n"
+	      "  -lat DEG -lon DEG\n"
+	      "                 your location (north and east positive): use the day colors\n"
+	      "                 between sunrise and sunset, and show the next one under the date\n"
+	      "  -dayfg COLOR   daytime time color (default #0088f8)\n"
+	      "  -daydatefg COLOR\n"
+	      "                 daytime date color (default #005fae)\n"
+	      "  -nosuntimes    keep the day colors but hide the next sunrise/sunset\n"
 	      "Press q or Escape to quit.\n", stderr);
 	exit(2);
 }
@@ -307,12 +427,29 @@ static void parse_args(int argc, char **argv)
 		else if (!strcmp(a, "-fg")) val = &opt.fg;
 		else if (!strcmp(a, "-datefg")) val = &opt.datefg;
 		else if (!strcmp(a, "-bg")) val = &opt.bg;
+		else if (!strcmp(a, "-dayfg")) val = &opt.dayfg;
+		else if (!strcmp(a, "-daydatefg")) val = &opt.daydatefg;
+		else if (!strcmp(a, "-lat")) val = &opt.lat_s;
+		else if (!strcmp(a, "-lon")) val = &opt.lon_s;
+		else if (!strcmp(a, "-nosuntimes")) opt.suntimes = 0;
 		else usage();
 
 		if (val) {
 			if (++i >= argc) usage();
 			*val = argv[i];
 		}
+	}
+
+	if (!opt.lat_s != !opt.lon_s)
+		die("-lat and -lon must be given together", NULL);
+	if (opt.lat_s) {
+		char *end1, *end2;
+		opt.lat = strtod(opt.lat_s, &end1);
+		opt.lon = strtod(opt.lon_s, &end2);
+		if (*end1 || *end2 || end1 == opt.lat_s || end2 == opt.lon_s ||
+		    fabs(opt.lat) > 90 || fabs(opt.lon) > 180)
+			die("bad -lat/-lon: ", opt.lat_s);
+		opt.sun = 1;
 	}
 }
 
@@ -334,6 +471,8 @@ int main(int argc, char **argv)
 
 	color(opt.fg, &c_fg);
 	color(opt.datefg, &c_date);
+	color(opt.dayfg, &c_dayfg);
+	color(opt.daydatefg, &c_daydate);
 	color(opt.bg, &c_bg);
 
 	/* override_redirect: no window manager decorations, even if one runs. */

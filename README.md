@@ -32,5 +32,17 @@ The old Chromium session is saved as `/home/clock/.xsession.chromium.bak`.
 
     pi-clock [-24] [-noseconds] [-nodate] [-datefmt FMT] [-font PAT] [-datefont PAT]
              [-fg COLOR] [-datefg COLOR] [-bg COLOR]
+             [-lat DEG -lon DEG] [-dayfg COLOR] [-daydatefg COLOR] [-nosuntimes]
 
 To change them, edit the `exec` line in `~clock/.xsession`, then restart nodm.
+
+## Sunrise and sunset
+
+Given a location (decimal degrees, north and east positive), the clock calculates
+sunrise and sunset itself, with no network access:
+
+    exec "$HOME"/bin/pi-clock -lat 40.71 -lon -74.01
+
+From sunrise to sunset it uses the day colors (`-dayfg`, `-daydatefg`; blue by default,
+with no red). The rest of the time it uses `-fg` and `-datefg`. A small line under the date
+shows the next event, such as "Sunset 5:31 PM". `-nosuntimes` hides that line.
