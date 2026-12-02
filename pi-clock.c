@@ -21,11 +21,17 @@
 #include <sys/time.h>
 #include <time.h>
 
-#define SIDE_SCALE 0.44 /* AM/PM + seconds column, relative to H:MM digits */
-#define DATE_SCALE 0.30 /* date size relative to the H:MM digits */
-#define SUN_SCALE 0.12  /* sunrise/sunset line size relative to the H:MM digits */
-#define FILL_W 0.92     /* max fraction of screen width the clock may use */
-#define FILL_H 0.85     /* max fraction of screen height */
+/* Proportions measured from clocktab.com, relative to the H:MM digit height. */
+#define SIDE_SCALE 0.466 /* AM/PM + seconds column font size */
+#define SIDE_CELL 0.54   /* character pitch in the side column (it's letter-spaced) */
+#define SIDE_GAP 0.45    /* ink gap between the H:MM digits and the side column */
+#define SIDE_RAISE 0.07  /* AM/PM tops sit this far above the digit tops */
+#define DATE_SCALE 0.25  /* date font size */
+#define DATE_GAP 0.46    /* digit baseline to the top of the date's capitals */
+#define SUN_SCALE 0.12   /* sunrise/sunset line font size */
+#define FILL_W 0.91      /* time ink spans this fraction of the screen width... */
+#define FILL_H 0.85      /* ...unless time + date would exceed this much height */
+#define DATE_MAX_W 0.96  /* shrink a long date to fit this fraction of the width */
 
 static struct {
 	const char *font, *datefont, *fg, *datefg, *dayfg, *daydatefg, *bg, *datefmt;
@@ -52,10 +58,15 @@ static XftDraw *xd;
 static XftColor c_fg, c_date, c_dayfg, c_daydate, c_bg;
 static XftColor *cur_fg = &c_fg, *cur_date = &c_date; /* night or day colors */
 static XftFont *f_time, *f_side, *f_date, *f_sun;
+static XftFont *f_date_fit;   /* f_date shrunk for a date too long to fit, or NULL */
+static char date_fit_for[256]; /* the date f_date_fit was chosen for */
+static double date_px;         /* f_date's pixel size */
 
-/* layout metrics, recomputed whenever the screen size changes */
-static int cell_w, colon_w;
-static int side_cell, side_gap, side_top; /* the AM/PM-over-seconds column */
+/* Layout metrics, recomputed when the screen size or the number of hour
+ * digits changes (the clock is sized to the time actually shown). */
+static int hour_digits = 2;
+static int cell_w, colon_w, pad_l, pad_r; /* pad_*: blank cell edge outside the ink */
+static int side_cell, side_gap, side_top, side_raise; /* the AM/PM-over-seconds column */
 static int digit_top, digit_h, base_y, date_base_y, sun_base_y;
 
 static void die(const char *msg, const char *arg)
@@ -88,7 +99,9 @@ static void close_fonts(void)
 	if (f_side) XftFontClose(dpy, f_side);
 	if (f_date) XftFontClose(dpy, f_date);
 	if (f_sun) XftFontClose(dpy, f_sun);
-	f_time = f_side = f_date = f_sun = NULL;
+	if (f_date_fit) XftFontClose(dpy, f_date_fit);
+	f_time = f_side = f_date = f_sun = f_date_fit = NULL;
+	date_fit_for[0] = 0;
 }
 
 static int max_digit_w(XftFont *f)
@@ -106,22 +119,25 @@ static int max_digit_w(XftFont *f)
 static int has_side(void) { return !opt.h24 || opt.seconds; }
 static int has_sunline(void) { return opt.sun && opt.suntimes; }
 
-/* Open fonts with the H:MM digits at `px` pixels; return the size of the
- * widest possible clock line and of the whole (clock + date) block.
+/* Open fonts with the H:MM digits at `px` pixels; return the ink size of the
+ * clock line (for `hour_digits` hour digits) and of the clock + date block.
+ * The sunrise/sunset line isn't part of the block: it goes in the margin below.
  *
- *   H:MM  AM        big hours and minutes, with a small column on the right:
- *         ss        AM/PM top-aligned, seconds baseline-aligned
+ *   H:MM  A M       big hours and minutes, with a small letter-spaced column:
+ *         s s       AM/PM top-aligned, seconds baseline-aligned
  *   Weekday - Month day
+ *
  *   Sunset 5:32 PM               (or the next sunrise, after dark)
  */
 static void open_fonts(double px, int *bw, int *bh)
 {
 	XGlyphInfo e;
+	int top, bottom;
 
 	close_fonts();
 	f_time = font_at(opt.font, px);
 	f_side = font_at(opt.font, px * SIDE_SCALE);
-	f_date = font_at(opt.datefont, px * DATE_SCALE);
+	f_date = font_at(opt.datefont, date_px = px * DATE_SCALE);
 	if (has_sunline())
 		f_sun = font_at(opt.datefont, px * SUN_SCALE);
 
@@ -131,54 +147,71 @@ static void open_fonts(double px, int *bw, int *bh)
 	e = extents(f_time, "0123456789");
 	digit_top = e.y;
 	digit_h = e.height;
-	*bw = 4 * cell_w + colon_w;
+	pad_l = pad_r = (cell_w - extents(f_time, "0").width) / 2;
+	*bw = (hour_digits + 2) * cell_w + colon_w;
+	top = 0; /* y offsets below are from the digit tops; layout() places them */
 
 	if (has_side()) {
-		int w = 0;
-		side_cell = max_digit_w(f_side);
+		int pad_side;
+		side_cell = digit_h * SIDE_CELL;
 		side_top = extents(f_side, opt.h24 ? "0123456789" : "AMP0123456789").y;
-		side_gap = px * 0.12;
-		if (opt.seconds)
-			w = 2 * side_cell;
-		if (!opt.h24) {
-			int a = extents(f_side, "AM").xOff, p = extents(f_side, "PM").xOff;
-			if (a > w) w = a;
-			if (p > w) w = p;
-		}
-		*bw += side_gap + w;
+		side_raise = opt.h24 ? 0 : digit_h * SIDE_RAISE;
+		pad_side = (side_cell - extents(f_side, "0").width) / 2;
+		side_gap = digit_h * SIDE_GAP - pad_r - pad_side;
+		pad_r = pad_side;
+		*bw += side_gap + 2 * side_cell;
+		top = -side_raise;
 	}
-	/* Baselines below are offsets from the top of the block; layout() adds it. */
-	*bh = digit_h;
+	*bw -= pad_l + pad_r;
+
+	bottom = digit_h;
 	if (opt.date) {
-		date_base_y = *bh + digit_h * 0.30 + f_date->ascent;
-		*bh = date_base_y + f_date->descent;
+		date_base_y = digit_h * (1 + DATE_GAP) + extents(f_date, "M").y;
+		bottom = date_base_y + f_date->descent;
 	}
-	if (has_sunline()) {
-		sun_base_y = *bh + digit_h * (opt.date ? 0.12 : 0.30) + f_sun->ascent;
-		*bh = sun_base_y + f_sun->descent;
-	}
+	*bh = bottom - top;
 }
 
 static void layout(void)
 {
 	double maxw = W * FILL_W, maxh = H * FILL_H, px = 100, sw, sh;
-	int bw, bh, top;
+	int bw, bh, dtop, bottom;
 
 	open_fonts(px, &bw, &bh);
 	sw = maxw / bw;
 	sh = maxh / bh;
 	px *= sw < sh ? sw : sh;
-	/* Glyph metrics don't scale perfectly linearly; shrink until it fits. */
-	for (int i = 0; i < 20; i++) {
+	/* Glyph metrics don't scale perfectly linearly; nudge until it just fits. */
+	for (int i = 0; i < 40; i++) {
 		open_fonts(px, &bw, &bh);
 		if (bw <= maxw && bh <= maxh)
 			break;
-		px *= 0.97;
+		px *= 0.99;
 	}
-	top = (H - bh) / 2;
-	base_y = top + digit_top;
-	date_base_y += top;
-	sun_base_y += top;
+	/* Centre the clock + date block; digit tops at dtop. */
+	dtop = (H - bh) / 2 + (has_side() ? side_raise : 0);
+	base_y = dtop + digit_top;
+	date_base_y += dtop;
+	bottom = opt.date ? date_base_y + f_date->descent : dtop + digit_h;
+	/* Sunrise/sunset: centred in the margin below the block. */
+	if (has_sunline())
+		sun_base_y = bottom + (H - bottom - f_sun->ascent - f_sun->descent) / 2 +
+		             f_sun->ascent;
+}
+
+/* f_date, or a smaller copy of it if `date` is too wide for the screen. */
+static XftFont *date_font(const char *date)
+{
+	int w = extents(f_date, date).xOff, maxw = W * DATE_MAX_W;
+
+	if (w <= maxw)
+		return f_date;
+	if (strcmp(date, date_fit_for)) {
+		if (f_date_fit) XftFontClose(dpy, f_date_fit);
+		f_date_fit = font_at(opt.datefont, date_px * maxw / w);
+		snprintf(date_fit_for, sizeof date_fit_for, "%s", date);
+	}
+	return f_date_fit;
 }
 
 static void make_surface(void)
@@ -207,14 +240,6 @@ static void draw_cells(XftFont *f, int cell, int x, int y, const char *t)
 	}
 }
 
-static int side_width(const char *ampm, const char *secs)
-{
-	int w = secs ? 2 * side_cell : 0;
-	if (ampm && extents(f_side, ampm).xOff > w)
-		w = extents(f_side, ampm).xOff;
-	return w;
-}
-
 static void center_text(XftColor *c, XftFont *f, int y, const char *s)
 {
 	XftDrawStringUtf8(xd, c, f, (W - extents(f, s).xOff) / 2, y,
@@ -224,23 +249,28 @@ static void center_text(XftColor *c, XftFont *f, int y, const char *s)
 static void render(const char *hm, const char *ampm, const char *secs, const char *date,
                    const char *sun)
 {
-	int tw = 0, x;
+	int tw = 0, x, hd = strcspn(hm, ":");
 
+	if (hd != hour_digits) { /* e.g. 9:59 -> 10:00: resize to fill the width */
+		hour_digits = hd;
+		layout();
+	}
 	XftDrawRect(xd, &c_bg, 0, 0, W, H);
 
 	for (const char *p = hm; *p; p++)
 		tw += *p == ':' ? colon_w : cell_w;
-	x = (W - (tw + (ampm || secs ? side_gap + side_width(ampm, secs) : 0))) / 2;
+	if (has_side())
+		tw += side_gap + 2 * side_cell;
+	x = (W - (tw - pad_l - pad_r)) / 2 - pad_l; /* centre the ink, not the cells */
 	draw_cells(f_time, cell_w, x, base_y, hm);
-	x += tw + side_gap;
+	x += tw - 2 * side_cell;
 
-	if (ampm) /* top-aligned with the big digits */
-		XftDrawStringUtf8(xd, cur_fg, f_side, x, base_y - digit_top + side_top,
-		                  (const FcChar8 *)ampm, strlen(ampm));
+	if (ampm) /* top-aligned with the big digits, raised a little */
+		draw_cells(f_side, side_cell, x, base_y - digit_top - side_raise + side_top, ampm);
 	if (secs) /* baseline-aligned with the big digits */
 		draw_cells(f_side, side_cell, x, base_y, secs);
 	if (date)
-		center_text(cur_date, f_date, date_base_y, date);
+		center_text(cur_date, date_font(date), date_base_y, date);
 	if (sun && *sun)
 		center_text(cur_date, f_sun, sun_base_y, sun);
 	show();
